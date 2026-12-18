@@ -1,0 +1,8 @@
+/.esphome/
+/secrets.yaml
+/build/
+/backups/
+/**/__pycache__/
+/tests/test_nixie_frame
+/tests/sim_clock
+.DS_Store

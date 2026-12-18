@@ -1,0 +1,310 @@
+# ESPHome firmware for the 6-tube iNixie clock (ESP32-C3-MINI, 4 MB flash).
+#
+# Features:
+#   - 6 nixie tubes + colon via a 64-bit shift register chain (SPI)
+#   - RX8025T RTC with hourly NTP resync written back to the RTC
+#   - 20 kHz LEDC brightness PWM (quiet; avoids the vendor 300 Hz coil whine)
+#   - automatic brightness from the LDR light sensor, with manual override
+#   - 6 x WS2812 RGB backlight (one per tube socket) controlled from HA
+#   - LIS3DH accelerometer: moving the clock scrambles the digits briefly
+#   - boot animation, HH:MM:SS display with blinking colon, date at minute end
+#   - WiFi station + secured fallback AP, ESPHome API, OTA, safe mode
+#
+# Copy secrets.yaml.example to secrets.yaml and fill in the credentials.
+#
+# Build:  esphome compile inixie-clock.yaml  (or scripts/build.sh)
+# Flash:  first time over USB serial (scripts/flash.sh), after that OTA.
+
+esphome:
+  name: inixie
+  friendly_name: iNixie
+  min_version: 2026.12.0
+
+substitutions:
+  # IANA timezone. Both time platforms need it explicitly, otherwise ESPHome
+  # auto-detects the build machine's timezone and overrides the global one.
+  timezone: "Europe/Zagreb"
+
+esp32:
+  board: esp32-c3-m1i-kit
+  variant: esp32c3
+  flash_size: 4MB
+  framework:
+    type: esp-idf
+
+# The ESP32-C3 default (USB_SERIAL_JTAG) owns GPIO18/19, which this board uses
+# for brightness PWM and the aux output. The clock's USB-C port is a CH340C on
+# UART0, so log there.
+logger:
+  hardware_uart: UART0
+  baud_rate: 115200
+  level: INFO
+  # Host-side `esphome logs` opens the serial port with DTR/RTS deasserted;
+  # on this board's CH340C wiring asserting them holds the chip in download mode.
+  deassert_rts_dtr: true
+
+external_components:
+  - source:
+      type: local
+      path: components
+    components: [nixie_tube, i2c_probe]
+
+spi:
+  clk_pin: GPIO9
+  mosi_pin: GPIO7
+
+i2c:
+  sda: GPIO8
+  scl: GPIO2
+  scan: true
+  frequency: 100kHz
+
+# Time: the RTC is the primary source at boot; NTP resyncs hourly and writes
+# each sync back into the RTC (UTC, which is what ESPHome's rx8025t expects).
+time:
+  - platform: rx8025t
+    id: rtc
+    address: 0x32
+    update_interval: 10s
+    timezone: ${timezone}
+  - platform: sntp
+    id: ntp
+    servers:
+      - 0.pool.ntp.org
+      - 1.pool.ntp.org
+      - 2.pool.ntp.org
+    update_interval: 1h
+    timezone: ${timezone}
+    on_time_sync:
+      then:
+        - rx8025t.write_time:
+            id: rtc
+        - logger.log: "NTP synced -> RTC updated"
+
+# Accelerometer (LIS3DH at 0x19): moving the clock scrambles the display.
+motion:
+  - platform: lis3dh
+    id: accel
+    address: 0x19
+    update_interval: 100ms
+    accelerometer_range: 2G
+    accelerometer_odr: 100HZ
+    operating_mode: HIGH_RESOLUTION
+
+# Brightness PWM: GPIO18, 20 kHz (silent; vendor's 300 Hz caused coil whine).
+# Inverted: brightness 1.0 -> duty 0 (full), 0.0 -> duty 1.0 (dimmest).
+output:
+  - platform: ledc
+    id: tube_pwm
+    pin: GPIO18
+    frequency: 20000Hz
+    inverted: true
+    # Below ~40% physical brightness the HV boost sags and digits go partially
+    # dark, so map the bottom of the HA slider to 50% duty.
+    min_power: 50%
+  # Aux / status line, driven low.
+  - platform: gpio
+    id: aux_out
+    pin: GPIO19
+
+light:
+  - platform: monochromatic
+    id: tube_brightness
+    name: "Nixie Brightness"
+    output: tube_pwm
+    restore_mode: ALWAYS_ON
+    default_transition_length: 0s
+    write_on_setup: true
+  - platform: esp32_rmt_led_strip
+    id: rgb_leds
+    name: "RGB Leds"
+    pin: GPIO1
+    num_leds: 6
+    chipset: WS2812
+    channel_colors: GRB
+    restore_mode: ALWAYS_OFF
+    # Write the (off) state at boot so the first LED does not hold its
+    # power-up green latch state until the first toggle.
+    write_on_setup: true
+
+# LDR light sensor on ADC1 GPIO0.
+sensor:
+  - platform: adc
+    id: ldr
+    pin: GPIO0
+    name: "Light Sensor Raw"
+    raw: true
+    unit_of_measurement: ""
+    update_interval: 1s
+    attenuation: 12db
+    samples: 16
+  # Maps raw LDR (0..4095) to brightness %; darker room -> dimmer.
+  - platform: template
+    id: auto_brightness_pct
+    name: "Auto Brightness Computed"
+    unit_of_measurement: "%"
+    accuracy_decimals: 0
+    update_interval: 1s
+    lambda: |-
+      if (!id(ldr).has_state()) return {};
+      float raw = id(ldr).state;
+      float pct = (raw - 200.0f) / 3000.0f * 100.0f;
+      if (pct < 10.0f) pct = 10.0f;
+      if (pct > 100.0f) pct = 100.0f;
+      return pct;
+    on_value:
+      then:
+        - script.execute: apply_brightness
+
+number:
+  - platform: template
+    id: manual_brightness
+    name: "Manual Brightness"
+    min_value: 0
+    max_value: 100
+    step: 1
+    initial_value: 60
+    optimistic: true
+    restore_value: true
+    unit_of_measurement: "%"
+    on_value:
+      then:
+        - script.execute: apply_brightness
+
+switch:
+  - platform: template
+    id: vibration_enabled
+    name: "Vibration Scramble"
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+  - platform: template
+    id: auto_brightness
+    name: "Auto Brightness"
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+    on_turn_on:
+      - script.execute: apply_brightness
+    on_turn_off:
+      - script.execute: apply_brightness
+
+binary_sensor:
+  - platform: motion
+    motion_id: accel
+    id: accel_moving
+    name: "Vibration Motion"
+    type: moving
+    threshold: 0.12
+    duration: 2s
+    on_press:
+      then:
+        - if:
+            condition:
+              switch.is_on: vibration_enabled
+            then:
+              - script.execute: vibration_scramble
+
+# Optional diagnostic: scans I2C and identifies the devices present.
+i2c_probe:
+  id: probe
+  scan_on_boot: true
+  report:
+    name: "I2C Probe Report"
+
+globals:
+  - id: boot_start_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+  - id: scramble_active
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+
+script:
+  # Vibration scramble: show random digits for ~2.5 s, then the clock resumes.
+  - id: vibration_scramble
+    then:
+      - lambda: |-
+          id(scramble_active) = true;
+      - repeat:
+          count: 25
+          then:
+            - lambda: |-
+                char buf[7];
+                for (int i = 0; i < 6; i++)
+                  buf[i] = char('0' + (random_uint32() % 10));
+                buf[6] = '\0';
+                id(nixie).print(buf);
+            - delay: 100ms
+      - lambda: |-
+          id(scramble_active) = false;
+  - id: apply_brightness
+    then:
+      - lambda: |-
+          float level;
+          if (id(auto_brightness).state) {
+            float pct = id(auto_brightness_pct).state;
+            if (pct != pct) return;  // NaN until first reading
+            level = pct / 100.0f;
+          } else {
+            level = id(manual_brightness).state / 100.0f;
+          }
+          if (level < 0.1f) level = 0.1f;
+          id(tube_brightness).make_call().set_state(true).set_brightness(level).perform();
+
+display:
+  - platform: nixie_tube
+    id: nixie
+    latch_pin: GPIO10
+    update_interval: 250ms
+    lambda: |-
+      if (id(scramble_active)) return;  // vibration scramble owns the display
+      if (id(boot_start_ms) == 0) id(boot_start_ms) = millis();
+      uint32_t elapsed = millis() - id(boot_start_ms);
+      // Boot animation: "8-----" .. "888888", one tube every 300 ms, then a
+      // 1000 ms hold (5*300 + 1000 = 2500 ms).
+      if (elapsed < 2500) {
+        int lit = (elapsed < 1500) ? (elapsed / 300 + 1) : 6;
+        if (lit > 6) lit = 6;
+        static const char kAll[] = "888888";
+        char buf[7];
+        for (int i = 0; i < 6; i++) buf[i] = (i < lit) ? kAll[i] : '-';
+        buf[6] = '\0';
+        it.print(buf);
+        return;
+      }
+      auto t = id(rtc).now();
+      if (!t.is_valid()) { it.print("------"); return; }
+      // Last 3 seconds of each minute: show the date (YYMMDD), colon off.
+      if (t.second >= 57) {
+        it.printf("%02d%02d%02d", t.year % 100, t.month, t.day_of_month);
+        return;
+      }
+      it.printf("%02d%02d%02d", t.hour, t.minute, t.second);
+      it.set_colon((t.second % 2) == 0);
+
+safe_mode:
+
+ota:
+  - platform: esphome
+
+wifi:
+  networks:
+    - ssid: !secret wifi_ssid
+      password: !secret wifi_password
+  ap:
+    ssid: !secret ap_ssid
+    password: !secret ap_password
+    ap_timeout: 5min
+  power_save_mode: none
+
+api:
+  encryption:
+    key: !secret api_encryption_key
+  actions:
+    - action: set_rtc_time
+      then:
+        - rx8025t.write_time:
+            id: rtc
+
+captive_portal:
