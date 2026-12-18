@@ -129,6 +129,10 @@ light:
 
 # LDR light sensor on ADC1 GPIO0.
 sensor:
+  - platform: wifi_signal
+    id: wifi_rssi
+    name: "WiFi Signal"
+    update_interval: 60s
   - platform: adc
     id: ldr
     pin: GPIO0

@@ -20,6 +20,7 @@ digit scramble.
 - Boot animation, `HHMMSS` with 1 Hz blinking colon, date (`YYMMDD`) for the
   last 3 seconds of each minute
 - Wi-Fi station + secured fallback AP, ESPHome API, OTA, safe mode
+- Wi-Fi RSSI sensor (`WiFi Signal`, dBm) in Home Assistant for diagnostics
 
 ## Hardware
 
