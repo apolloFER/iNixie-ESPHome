@@ -12,7 +12,9 @@ digit scramble.
 - 6 nixie tubes + colon driven through a 64-bit shift register chain over SPI
 - RX8025T RTC; NTP resyncs hourly and writes the time back to the RTC
 - 20 kHz LEDC brightness PWM — silent, unlike the vendor's 300 Hz buzz
-- LDR auto-brightness with manual override and a minimum-duty floor
+- LDR auto-brightness with manual override and a 40% minimum-duty floor
+- Night mode: tubes blank and RGB off between configurable off/on times
+  (`Night Mode` switch, `Night Off Time` / `Night On Time` entities in HA)
 - 6 × WS2812 RGB LEDs (one under each tube), controlled from Home Assistant
 - LIS3DH accelerometer: moving the clock scrambles the digits for ~2.5 s
 - Boot animation, `HHMMSS` with 1 Hz blinking colon, date (`YYMMDD`) for the
@@ -140,7 +142,7 @@ host C++ compiler and checks:
 ## Design notes
 
 - **Brightness**: the `tube_brightness` light owns the LEDC output; the
-  display component only shifts frames. `min_power: 50%` keeps the boost
+  display component only shifts frames. `min_power: 40%` keeps the boost
   converter in its linear range (below ~40% physical duty some segments dim).
 - **RTC/timezone**: ESPHome's `rx8025t` treats the RTC as UTC (`now()` applies
   the configured timezone). Both `rx8025t` and `sntp` must declare the same
@@ -151,6 +153,12 @@ host C++ compiler and checks:
   `UART0` (the CH340C USB-C port).
 - **No buttons**: this clock has no physical buttons; everything is controlled
   through Home Assistant / the ESPHome API.
+- **Night mode**: between `Night Off Time` and `Night On Time` (local time,
+  the window may wrap midnight) the display lambda stops refreshing and the
+  tubes go blank (all-zero frame, as in the vendor firmware's auto on/off),
+  and RGB LEDs are switched off; their previous colour/brightness is restored
+  when the window ends. All three controls are HA entities and persist across
+  reboots. An `interval` re-checks the window every 20 s and at boot.
 - **Diagnostic probe**: `i2c_probe` runs once at boot and publishes what it
   finds on the I²C bus (disable it in `inixie-clock.yaml` if you don't need it).
 

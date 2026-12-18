@@ -53,7 +53,7 @@ shift-register chain.
 
 - LEDC on GPIO18, **inverted**: brightness 1.0 → duty 0 (full), 0.0 → duty 1.0.
 - Below ~40% physical duty the ~170 V boost converter sags and parts of digits
-  go dark. The config therefore floors the output with `min_power: 50%`.
+  go dark. The config therefore floors the output with `min_power: 40%`.
 - 20 kHz PWM is inaudible; the vendor's 300 Hz setting produces the coil whine.
 
 ## Power / safety
