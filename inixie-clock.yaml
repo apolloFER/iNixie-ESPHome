@@ -288,6 +288,7 @@ script:
   - id: vibration_scramble
     then:
       - lambda: |-
+          if (id(night_mode)) return;
           id(scramble_active) = true;
       - repeat:
           count: 25
@@ -304,9 +305,11 @@ script:
   # Night mode enter: blank all tubes and zero RGB (save current RGB state).
   - id: night_enter
     then:
+      - script.stop: vibration_scramble
       - lambda: |-
           if (id(night_mode)) return;
           id(night_mode) = true;
+          id(scramble_active) = false;
           auto rgb = id(rgb_leds).remote_values;
           id(rgb_saved_on) = rgb.is_on();
           id(rgb_saved_r) = rgb.get_red();
@@ -407,6 +410,8 @@ wifi:
     password: !secret ap_password
     ap_timeout: 5min
   power_save_mode: none
+  # Max TX power (ESP32-C3 max: 20.5 dBm) to help the weak onboard antenna.
+  output_power: 20.5dB
 
 api:
   encryption:
