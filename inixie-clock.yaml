@@ -166,6 +166,8 @@ sensor:
     attenuation: 12db
     samples: 16
   # Maps raw LDR (0..4095) to brightness %; darker room -> dimmer.
+  # Quantized to 5% steps with a 4% deadband (delta filter): the 2024 stock FW
+  # only had ~6 coarse levels, so small ADC noise should not move the tubes.
   - platform: template
     id: auto_brightness_pct
     name: "Auto Brightness Computed"
@@ -179,6 +181,10 @@ sensor:
       if (pct < 10.0f) pct = 10.0f;
       if (pct > 100.0f) pct = 100.0f;
       return pct;
+    filters:
+      # Quantize first, then drop any step below 5% from the last reported value.
+      - round_to_multiple_of: 5
+      - delta: 4.0
     on_value:
       then:
         - script.execute: apply_brightness
