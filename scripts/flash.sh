@@ -43,3 +43,4 @@ echo "Flashing $IMAGE -> $PORT at $BAUD baud"
   --before default-reset --after hard-reset \
   write-flash --flash-size 4MB 0x0 "$IMAGE"
 echo "Flashed. Device reboots into ESPHome."
+echo "First boot: join Wi-Fi 'iNixie Setup' (password 'inixie-setup') to configure your network."

@@ -3,6 +3,7 @@ name: CI
 on:
   push:
   pull_request:
+  workflow_dispatch:
 
 jobs:
   tests:
@@ -16,8 +17,47 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Ensure default config carries no secrets
+        run: |
+          if grep -v '^[[:space:]]*#' inixie-clock.yaml | grep -n '!secret'; then
+            echo "inixie-clock.yaml must not reference secrets in the default config" >&2
+            exit 1
+          fi
       - name: Validate ESPHome config
         run: |
-          cp secrets.yaml.example secrets.yaml
-          docker run --rm -v "$PWD":/config ghcr.io/esphome/esphome:latest \
+          docker run --rm -v "$PWD":/config ghcr.io/esphome/esphome:2026.12.1 \
+            -s components_source components \
             config /config/inixie-clock.yaml
+
+  release:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [tests, config]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: 0.1.${{ github.run_number }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cache ESPHome toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/esphome-inixie
+          key: esphome-2026.12.1-idf
+          restore-keys: esphome-2026.12.1-
+      - name: Build firmware
+        run: PROJECT_VERSION="$VERSION" ./scripts/build.sh
+      - name: Collect release assets
+        run: |
+          mkdir -p dist
+          cp build/inixie/build/firmware.factory.bin dist/
+          cp build/inixie/build/firmware.ota.bin dist/
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ env.VERSION }}
+          name: v${{ env.VERSION }}
+          generate_release_notes: true
+          files: |
+            dist/firmware.factory.bin
+            dist/firmware.ota.bin

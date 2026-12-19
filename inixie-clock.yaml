@@ -8,22 +8,47 @@
 #   - 6 x WS2812 RGB backlight (one per tube socket) controlled from HA
 #   - LIS3DH accelerometer: moving the clock scrambles the digits briefly
 #   - boot animation, HH:MM:SS display with blinking colon, date at minute end
-#   - WiFi station + secured fallback AP, ESPHome API, OTA, safe mode
+#   - WiFi setup AP + captive portal, ESPHome API (runtime-provisioned
+#     encryption), OTA, safe mode
 #
-# Copy secrets.yaml.example to secrets.yaml and fill in the credentials.
+# No Wi-Fi credentials or API key live in this file. On first boot the clock
+# opens the "iNixie Setup" access point (password "inixie-setup"); join it and
+# enter your network on the captive portal page. Credentials are stored in the
+# clock's flash and survive OTA updates. To bake Wi-Fi into your own image,
+# uncomment the `networks:` block at the bottom of this file.
 #
-# Build:  esphome compile inixie-clock.yaml  (or scripts/build.sh)
+# Build:  scripts/build.sh  (or: esphome -s components_source components compile inixie-clock.yaml)
 # Flash:  first time over USB serial (scripts/flash.sh), after that OTA.
 
-esphome:
+substitutions:
+  # Device name and friendly name. name_add_mac_suffix appends the last MAC
+  # digits at runtime so several clocks can coexist (inixie-1a2b3c).
   name: inixie
   friendly_name: iNixie
-  min_version: 2026.12.0
-
-substitutions:
+  # Reported as the ESPHome project version; release builds override it.
+  project_version: "0.1.0"
   # IANA timezone. Both time platforms need it explicitly, otherwise ESPHome
   # auto-detects the build machine's timezone and overrides the global one.
   timezone: "Europe/Zagreb"
+  # Where the custom components come from. The default fetches this repository,
+  # which is what an adopted single-file YAML needs; scripts/build.sh overrides
+  # it with the local components/ directory so uncommitted changes are built:
+  #   esphome -s components_source components compile inixie-clock.yaml
+  components_source: github://apolloFER/iNixie-ESPHome@main
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+  name_add_mac_suffix: true
+  min_version: 2026.12.0
+  project:
+    name: apollofer.inixie
+    version: ${project_version}
+
+# Lets ESPHome Device Builder discover the clock and adopt it with its web UI.
+dashboard_import:
+  package_import_url: github://apolloFER/iNixie-ESPHome/inixie-clock.yaml@main
+  import_full_config: true
 
 esp32:
   board: esp32-c3-m1i-kit
@@ -44,9 +69,7 @@ logger:
   deassert_rts_dtr: true
 
 external_components:
-  - source:
-      type: local
-      path: components
+  - source: ${components_source}
     components: [nixie_tube, i2c_probe]
 
 spi:
@@ -402,20 +425,35 @@ ota:
   - platform: esphome
 
 wifi:
-  networks:
-    - ssid: !secret wifi_ssid
-      password: !secret wifi_password
+  # No station credentials here: on boot the clock opens this access point and
+  # the captive portal accepts your network, saved to flash across updates.
+  #
+  # Prefer baking Wi-Fi into your own image? Uncomment `networks:` below (put
+  # the values in secrets.yaml, or inline them) and rebuild; the AP then acts
+  # as a fallback.
+  # networks:
+  #   - ssid: !secret wifi_ssid
+  #     password: !secret wifi_password
   ap:
-    ssid: !secret ap_ssid
-    password: !secret ap_password
+    ssid: "iNixie Setup"
+    password: "inixie-setup"
     ap_timeout: 5min
+  # Avoid power-save latency on the API/OTA.
   power_save_mode: none
   # Max TX power (ESP32-C3 max: 20.5 dBm) to help the weak onboard antenna.
   output_power: 20.5dB
 
 api:
+  # Key intentionally unset: no secret ships in the firmware. Until a key is
+  # set at runtime the device accepts plaintext connections (and OTA uploads),
+  # so it works out of the box; a client that supports provisioning can set a
+  # key, after which API and OTA both use it. To pin a key up front, add
+  # `key: "<base64>"` under encryption (generate with `openssl rand -base64 32`).
   encryption:
-    key: !secret api_encryption_key
+  # The clock must keep running when Home Assistant is away, and the setup AP
+  # must stay up while unconfigured: never reboot just because no API client
+  # is connected.
+  reboot_timeout: 0s
   actions:
     - action: set_rtc_time
       then:

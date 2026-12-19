@@ -19,8 +19,18 @@ digit scramble.
 - LIS3DH accelerometer: moving the clock scrambles the digits for ~2.5 s
 - Boot animation, `HHMMSS` with 1 Hz blinking colon, date (`YYMMDD`) for the
   last 3 seconds of each minute
-- Wi-Fi station + secured fallback AP, ESPHome API, OTA, safe mode
+- Setup access point + captive portal for Wi-Fi onboarding (no Wi-Fi secrets
+  baked into the firmware); ESPHome API, OTA, safe mode
 - Wi-Fi RSSI sensor (`WiFi Signal`, dBm) in Home Assistant for diagnostics
+
+## Releases
+
+Every push to `main` builds and publishes a GitHub release with two assets:
+
+| Asset | Use |
+|---|---|
+| `firmware.factory.bin` | First install over USB serial (`esptool`, offset `0x0`) |
+| `firmware.ota.bin` | Updates over the air from Home Assistant / ESPHome |
 
 ## Hardware
 
@@ -42,8 +52,8 @@ chip map.
 ## Layout
 
 ```
-inixie-clock.yaml          single firmware config
-secrets.yaml.example       copy to secrets.yaml and fill in
+inixie-clock.yaml          single firmware config (no secrets)
+secrets.yaml.example       optional: only for baking your own Wi-Fi into a build
 components/
   nixie_tube/              display platform: 64-bit shift-register frame, bit table, colon
     nixie_frame.h          pure frame logic (host-testable)
@@ -77,49 +87,73 @@ docs/hardware.md           hardware reference and findings
    works — the HV boost stays unloaded and nothing can be damaged by a wrong
    frame.
 
-2. **Configure secrets**:
+2. **Flash the factory image** from the latest
+   [release](../../releases) over USB serial:
 
    ```
-   cp secrets.yaml.example secrets.yaml
+   scripts/flash.sh /dev/cu.usbserial-XXXX path/to/firmware.factory.bin
    ```
 
-   Set `wifi_ssid`, `wifi_password`, the fallback `ap_ssid` / `ap_password`,
-   and generate `api_encryption_key` with `openssl rand -base64 32`.
-   Set `timezone` in `inixie-clock.yaml` (default `Europe/Zagreb`).
+   This writes the image at `0x0` (bootloader + partition table + app).
 
-3. **Build**:
+3. **Onboard to Wi-Fi**. On first boot the clock opens an access point:
 
-   ```
-   scripts/build.sh
-   ```
+   - SSID: `iNixie Setup`
+   - Password: `inixie-setup`
+   - Portal: `http://192.168.4.1/`
 
-   Outputs `build/inixie/build/firmware.factory.bin` (serial) and
-   `firmware.ota.bin` (OTA).
+   Join the access point, enter your network on the captive portal page, and
+   save. The clock stores the credentials in flash (they survive OTA updates)
+   and switches to your network. The device name is `inixie-<last MAC digits>`
+   (e.g. `inixie-1a2b3c.local`), so several clocks can coexist.
 
-4. **First flash over USB serial**:
+4. **Add to ESPHome / Home Assistant**. The firmware advertises itself to
+   ESPHome Device Builder, which can adopt it and manage OTA updates. From
+   Home Assistant, add the ESPHome integration and point it at the device;
+   no API key is baked in, so plaintext is accepted until a key is provisioned
+   at runtime. The clock has no physical buttons; everything is controlled
+   through Home Assistant / the ESPHome API.
 
-   ```
-   scripts/flash.sh
-   ```
+### Building it yourself
 
-   This writes the factory image at `0x0` (bootloader + partition table + app).
-   The clock then boots into ESPHome, joins Wi-Fi, and appears in Home
-   Assistant via the ESPHome integration.
+```
+scripts/build.sh
+```
 
-5. **Updates** go over the air:
+Outputs `build/inixie/build/firmware.factory.bin` (serial) and
+`build/inixie/build/firmware.ota.bin` (OTA). The script builds against the
+local `components/` directory; the YAML's default `components_source` fetches
+this repository instead, which is what a single-file config adopted by
+Device Builder needs.
 
-   ```
-   esphome upload inixie-clock.yaml --device inixie.local
-   ```
+### Baking Wi-Fi into your own build
 
-   (or *Install → Wirelessly* in the ESPHome dashboard). OTA uses TCP 3232
-   and the API encryption key.
+The default image ships without Wi-Fi credentials. If you prefer your own
+build to join your network directly (with the AP as a fallback):
+
+1. Copy `secrets.yaml.example` to `secrets.yaml` and fill in `wifi_ssid` /
+   `wifi_password`.
+2. Uncomment the `networks:` block in `inixie-clock.yaml`.
+3. Rebuild and flash.
+
+### Updates over the air
+
+Once on your network:
+
+```
+esphome upload inixie-clock.yaml --device inixie-xxxxxx.local
+```
+
+or upload `firmware.ota.bin` from ESPHome Device Builder / Home Assistant. OTA
+uses TCP 3232; with no key provisioned it accepts plaintext uploads, and once a
+key is set it requires that key.
 
 ### Recovering
 
 | Situation | Action |
 |---|---|
-| ESPHome boots but Wi-Fi/config is broken | `safe_mode` after 10 failed boots; re-flash over serial or OTA |
+| ESPHome boots but Wi-Fi/config is broken | Re-flash over serial or OTA; after repeated quick resets `safe_mode` starts and keeps OTA available |
+| Saved Wi-Fi stops working (moved router, changed password) | Wait 5 minutes without a connection: the fallback AP (`iNixie Setup`) starts and the captive portal lets you enter new credentials |
 | Want the vendor firmware back | `scripts/restore.sh backups/full-flash-<stamp>.bin` |
 
 Flashing ESPHome replaces the partition table, so restoring the vendor image
@@ -139,6 +173,9 @@ host C++ compiler and checks:
   the day lights exactly one digit per tube and only the two colon bits).
 - `tests/sim_clock.cpp`: prints boot animation and `HHMMSS` as ASCII tubes,
   raw SPI frame bytes, and the decoded chain output.
+
+CI also validates `inixie-clock.yaml` with ESPHome and publishes a release on
+every push to `main`.
 
 ## Design notes
 
@@ -160,6 +197,16 @@ host C++ compiler and checks:
   and RGB LEDs are switched off; their previous colour/brightness is restored
   when the window ends. All three controls are HA entities and persist across
   reboots. An `interval` re-checks the window every 20 s and at boot.
+- **API reboot timeout**: `api.reboot_timeout: 0s` — the clock is a standalone
+  appliance and should not reboot when Home Assistant is away, and the setup
+  AP must stay up while unconfigured.
+- **No baked-in secrets**: `inixie-clock.yaml` has no `!secret` references;
+  CI rejects the default config if one is added. Wi-Fi is provisioned through
+  the captive portal and the API key (if any) at runtime.
+- **Components source**: the YAML fetches `components/` from GitHub
+  (`components_source`) so a single-file config adopted by Device Builder
+  works; `scripts/build.sh` overrides it with the local directory so local
+  component edits are compiled.
 - **Diagnostic probe**: `i2c_probe` runs once at boot and publishes what it
   finds on the I²C bus (disable it in `inixie-clock.yaml` if you don't need it).
 
